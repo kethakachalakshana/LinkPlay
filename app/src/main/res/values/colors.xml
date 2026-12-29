@@ -1,0 +1,12 @@
+<resources>
+    <color name="bg_dark">#0B0F17</color>
+    <color name="surface_card">#131B2B</color>
+    <color name="surface_input">#0F1624</color>
+    <color name="stroke_subtle">#22304A</color>
+    <color name="accent_cyan">#38BDF8</color>
+    <color name="accent_blue">#2563EB</color>
+    <color name="accent_green">#22C55E</color>
+    <color name="text_primary">#F8FAFC</color>
+    <color name="text_secondary">#94A3B8</color>
+    <color name="error_red">#F87171</color>
+</resources>
