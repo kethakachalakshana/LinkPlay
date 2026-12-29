@@ -206,7 +206,7 @@ object StreamExtractor {
                 if (code in 300..399 && !location.isNullOrBlank()) {
                     current = if (location.startsWith("http")) location else URL(URL(current), location).toString()
                 } else {
-                    return@try UrlCleaner.cleanUrl(current)
+                    return UrlCleaner.cleanUrl(current)
                 }
             }
             UrlCleaner.cleanUrl(current)
