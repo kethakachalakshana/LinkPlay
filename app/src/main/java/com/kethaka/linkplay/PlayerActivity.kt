@@ -1,280 +1,501 @@
 package com.kethaka.linkplay
 
+import android.annotation.SuppressLint
 import android.app.PictureInPictureParams
+import android.content.ActivityNotFoundException
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
 import android.view.View
-import android.view.WindowManager
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
-import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
-import com.kethaka.linkplay.databinding.ActivityPlayerBinding
+import androidx.media3.ui.PlayerView
+import com.google.android.material.button.MaterialButton
 import com.kethaka.linkplay.engine.ExtractedStream
 import com.kethaka.linkplay.engine.StreamExtractor
 import com.kethaka.linkplay.engine.UrlCleaner
+import com.kethaka.linkplay.engine.VideoQuality
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import okhttp3.OkHttpClient
-import java.util.concurrent.TimeUnit
 
-@OptIn(UnstableApi::class)
 class PlayerActivity : AppCompatActivity() {
 
-    private lateinit var binding: ActivityPlayerBinding
-    private var exoPlayer: ExoPlayer? = null
-    private var extractJob: Job? = null
-    private var currentUrl: String? = null
+    private lateinit var playerView: PlayerView
+    private lateinit var topOverlay: LinearLayout
+    private lateinit var btnBack: ImageButton
+    private lateinit var tvPlatformBadge: TextView
+    private lateinit var tvVideoTitle: TextView
+    private lateinit var btnPip: ImageButton
+    private lateinit var btnOpenBrowserTop: ImageButton
 
-    private val streamHttpClient by lazy {
-        OkHttpClient.Builder()
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .build()
-    }
+    private lateinit var webViewContainer: LinearLayout
+    private lateinit var webViewProgress: ProgressBar
+    private lateinit var webView: WebView
+    private lateinit var webActionBar: LinearLayout
+    private lateinit var tvWebHint: TextView
+    private lateinit var btnWebRetryNative: MaterialButton
+    private lateinit var btnWebReload: MaterialButton
+    private lateinit var btnWebExternal: MaterialButton
+    private lateinit var webFullscreenContainer: FrameLayout
+
+    private lateinit var loadingOverlay: LinearLayout
+    private lateinit var tvLoadingStatus: TextView
+    private lateinit var tvLoadingUrl: TextView
+
+    private lateinit var errorContainer: FrameLayout
+    private lateinit var tvErrorTitle: TextView
+    private lateinit var tvErrorMessage: TextView
+    private lateinit var btnRetry: MaterialButton
+    private lateinit var btnUpdateEngineError: MaterialButton
+    private lateinit var btnOpenBrowserError: MaterialButton
+
+    private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var extractJob: Job? = null
+    private var exoPlayer: ExoPlayer? = null
+    private var webInitialized = false
+    private var isWebMode = false
+    private var webFullscreenView: View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+
+    private var currentUrl: String = ""
+    private var currentPlatform: UrlCleaner.Platform = UrlCleaner.Platform.FACEBOOK
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        binding = ActivityPlayerBinding.inflate(layoutInflater)
-        setContentView(binding.root)
+        setContentView(R.layout.activity_player)
 
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        hideSystemBars()
-        setupButtons()
+        bindViews()
+        setupListeners()
+        setupBackNavigation()
 
-        handleIncomingIntent(intent)
+        val incoming = intent.getStringExtra(EXTRA_VIDEO_URL)
+            ?: intent.dataString
+            ?: intent.getStringExtra(Intent.EXTRA_TEXT)?.let { extractFirstUrl(it) }
+
+        if (incoming.isNullOrBlank()) {
+            showError("Invalid Link", "No supported video URL was provided.")
+            return
+        }
+
+        currentUrl = UrlCleaner.cleanUrl(incoming)
+        currentPlatform = UrlCleaner.detectPlatform(currentUrl)
+        tvPlatformBadge.text = currentPlatform.displayName
+        tvVideoTitle.text = "Loading..."
+
+        startNativeExtraction(currentUrl)
     }
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleIncomingIntent(intent)
+    private fun bindViews() {
+        playerView = findViewById(R.id.playerView)
+        topOverlay = findViewById(R.id.topOverlay)
+        btnBack = findViewById(R.id.btnBack)
+        tvPlatformBadge = findViewById(R.id.tvPlatformBadge)
+        tvVideoTitle = findViewById(R.id.tvVideoTitle)
+        btnPip = findViewById(R.id.btnPip)
+        btnOpenBrowserTop = findViewById(R.id.btnOpenBrowserTop)
+
+        webViewContainer = findViewById(R.id.webViewContainer)
+        webViewProgress = findViewById(R.id.webViewProgress)
+        webView = findViewById(R.id.webView)
+        webActionBar = findViewById(R.id.webActionBar)
+        tvWebHint = findViewById(R.id.tvWebHint)
+        btnWebRetryNative = findViewById(R.id.btnWebRetryNative)
+        btnWebReload = findViewById(R.id.btnWebReload)
+        btnWebExternal = findViewById(R.id.btnWebExternal)
+        webFullscreenContainer = findViewById(R.id.webFullscreenContainer)
+
+        loadingOverlay = findViewById(R.id.loadingOverlay)
+        tvLoadingStatus = findViewById(R.id.tvLoadingStatus)
+        tvLoadingUrl = findViewById(R.id.tvLoadingUrl)
+
+        errorContainer = findViewById(R.id.errorContainer)
+        tvErrorTitle = findViewById(R.id.tvErrorTitle)
+        tvErrorMessage = findViewById(R.id.tvErrorMessage)
+        btnRetry = findViewById(R.id.btnRetry)
+        btnUpdateEngineError = findViewById(R.id.btnUpdateEngineError)
+        btnOpenBrowserError = findViewById(R.id.btnOpenBrowserError)
     }
 
-    private fun setupButtons() {
-        binding.btnBack.setOnClickListener { finish() }
-
-        binding.btnPip.setOnClickListener { enterPipModeIfSupported() }
-
-        binding.btnOpenBrowserTop.setOnClickListener {
-            currentUrl?.let { openInSystemBrowser(it) }
+    private fun setupListeners() {
+        btnBack.setOnClickListener { handleBackNavigation() }
+        btnPip.setOnClickListener { enterPipIfSupported() }
+        btnOpenBrowserTop.setOnClickListener {
+            val activeUrl = if (isWebMode) webView.url ?: currentUrl else currentUrl
+            openInExternalBrowser(activeUrl)
         }
 
-        binding.btnRetry.setOnClickListener {
-            currentUrl?.let { startExtraction(it) }
-        }
-
-        binding.btnOpenBrowserError.setOnClickListener {
-            currentUrl?.let { openInSystemBrowser(it) }
-        }
-
-        binding.btnUpdateEngineError.setOnClickListener {
-            updateEngineAndRetry()
-        }
-
-        binding.playerView.setControllerVisibilityListener(
-            androidx.media3.ui.PlayerView.ControllerVisibilityListener { visibility ->
-                if (!isInPipMode()) {
-                    binding.topOverlay.visibility = visibility
-                }
+        btnWebRetryNative.setOnClickListener { startNativeExtraction(currentUrl) }
+        btnWebReload.setOnClickListener {
+            if (webInitialized) {
+                webView.reload()
+            } else {
+                showWebPlayer(currentUrl)
             }
-        )
+        }
+        btnWebExternal.setOnClickListener {
+            openInExternalBrowser(webView.url ?: currentUrl)
+        }
+
+        btnRetry.setOnClickListener { startNativeExtraction(currentUrl) }
+        btnOpenBrowserError.setOnClickListener { openInExternalBrowser(currentUrl) }
+        btnUpdateEngineError.setOnClickListener {
+            btnUpdateEngineError.isEnabled = false
+            btnUpdateEngineError.text = "Updating..."
+            activityScope.launch {
+                val result = StreamExtractor.updateEngine(this@PlayerActivity)
+                btnUpdateEngineError.isEnabled = true
+                btnUpdateEngineError.text = "Update Engine"
+                val msg = result.getOrElse { "Update failed: ${it.message}" }
+                Toast.makeText(this@PlayerActivity, msg, Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
-    private fun handleIncomingIntent(intent: Intent?) {
-        if (intent == null) {
-            finish()
-            return
-        }
-
-        val rawCandidate = when (intent.action) {
-            Intent.ACTION_VIEW -> intent.dataString
-            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
-            else -> intent.getStringExtra(EXTRA_VIDEO_URL)
-        }
-
-        val url = UrlCleaner.extractFirstUrl(rawCandidate)
-        if (url.isNullOrBlank()) {
-            Toast.makeText(this, "No playable link found", Toast.LENGTH_SHORT).show()
-            finish()
-            return
-        }
-
-        currentUrl = url
-        startExtraction(url)
+    private fun setupBackNavigation() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                handleBackNavigation()
+            }
+        })
     }
 
-    private fun startExtraction(url: String) {
+    private fun handleBackNavigation() {
+        if (webFullscreenView != null) {
+            exitWebFullscreen()
+            return
+        }
+        if (isWebMode && webInitialized && webView.canGoBack()) {
+            webView.goBack()
+            return
+        }
+        finish()
+    }
+
+    private fun startNativeExtraction(url: String) {
         extractJob?.cancel()
-        releasePlayer()
+        stopWebView()
+        isWebMode = false
 
-        val cleaned = UrlCleaner.cleanUrl(url)
-        val platform = UrlCleaner.detectPlatform(cleaned)
-        val quality = LinkPlayApp.getSavedQuality(this)
+        errorContainer.visibility = View.GONE
+        webViewContainer.visibility = View.GONE
+        playerView.visibility = View.VISIBLE
+        loadingOverlay.visibility = View.VISIBLE
+        tvLoadingStatus.text = "Extracting ${currentPlatform.displayName} stream..."
+        tvLoadingUrl.text = url
+        tvPlatformBadge.text = currentPlatform.displayName
+        tvVideoTitle.text = "Loading..."
 
-        binding.errorContainer.visibility = View.GONE
-        binding.loadingOverlay.visibility = View.VISIBLE
-        binding.topOverlay.visibility = View.VISIBLE
-        binding.tvPlatformBadge.text = platform.displayName
-        binding.tvVideoTitle.text = "Loading..."
-        binding.tvLoadingStatus.text = "Extracting ${platform.displayName} stream (${quality.label})..."
-        binding.tvLoadingUrl.text = cleaned
+        val prefs = getSharedPreferences("linkplay_prefs", Context.MODE_PRIVATE)
+        val quality = VideoQuality.fromId(prefs.getString("video_quality", VideoQuality.AUTO.id))
 
-        extractJob = lifecycleScope.launch {
-            val result = StreamExtractor.extract(this@PlayerActivity, cleaned, quality)
+        extractJob = activityScope.launch {
+            val result = StreamExtractor.extract(this@PlayerActivity, url, quality)
             result.onSuccess { stream ->
                 playStream(stream)
             }.onFailure { err ->
-                showError(
-                    title = "Couldn't Play ${platform.displayName} Video",
-                    message = err.message ?: "Unable to extract stream for this link."
-                )
+                val reason = err.message ?: "Direct stream unavailable."
+                val lower = reason.lowercase()
+                if (lower.contains("unavailable or has been removed")) {
+                    showError("Video Unavailable", reason)
+                } else {
+                    Toast.makeText(
+                        this@PlayerActivity,
+                        "Opening in Web Player...",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    showWebPlayer(url, reason)
+                }
             }
         }
     }
 
+    @OptIn(UnstableApi::class)
     private fun playStream(stream: ExtractedStream) {
-        binding.loadingOverlay.visibility = View.GONE
-        binding.errorContainer.visibility = View.GONE
-        binding.tvPlatformBadge.text = stream.platform.displayName
-        binding.tvVideoTitle.text = stream.title
+        releasePlayer()
+        isWebMode = false
+        currentPlatform = stream.platform
 
-        val dataSourceFactory = OkHttpDataSource.Factory(streamHttpClient).apply {
-            if (stream.headers.isNotEmpty()) {
-                setDefaultRequestProperties(stream.headers)
-            }
-            stream.headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
-                ?.value
-                ?.let { setUserAgent(it) }
+        loadingOverlay.visibility = View.GONE
+        errorContainer.visibility = View.GONE
+        webViewContainer.visibility = View.GONE
+        playerView.visibility = View.VISIBLE
+        tvPlatformBadge.text = "${stream.platform.displayName} • Native"
+        tvVideoTitle.text = stream.title
+
+        val dataSourceFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15000)
+            .setReadTimeoutMs(20000)
+            .setDefaultRequestProperties(stream.headers)
+
+        val userAgent = stream.headers["User-Agent"] ?: stream.headers["user-agent"]
+        if (!userAgent.isNullOrBlank()) {
+            dataSourceFactory.setUserAgent(userAgent)
         }
 
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
         val videoSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(stream.videoUrl))
-
-        val finalMediaSource = if (!stream.audioUrl.isNullOrBlank()) {
+        val finalSource = if (!stream.audioUrl.isNullOrBlank()) {
             val audioSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(stream.audioUrl))
             MergingMediaSource(videoSource, audioSource)
         } else {
             videoSource
         }
 
-        val player = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(mediaSourceFactory)
-            .build()
+        exoPlayer = ExoPlayer.Builder(this).build().also { player ->
+            playerView.player = player
+            player.setMediaSource(finalSource)
+            player.addListener(object : Player.Listener {
+                override fun onPlayerError(error: PlaybackException) {
+                    Toast.makeText(
+                        this@PlayerActivity,
+                        "Playback issue — switching to Web Player...",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    showWebPlayer(stream.originalUrl, error.message)
+                }
+            })
+            player.prepare()
+            player.playWhenReady = true
+        }
+    }
 
-        player.addListener(object : Player.Listener {
-            override fun onPlayerError(error: PlaybackException) {
-                showError(
-                    title = "Playback Interrupted",
-                    message = "The video stream expired or was blocked (${error.errorCodeName}). Tap Retry or open in browser."
-                )
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun initWebViewIfNeeded() {
+        if (webInitialized) return
+
+        val cookieManager = CookieManager.getInstance()
+        cookieManager.setAcceptCookie(true)
+        cookieManager.setAcceptThirdPartyCookies(webView, true)
+
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            loadsImagesAutomatically = true
+            allowFileAccess = false
+            allowContentAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            cacheMode = WebSettings.LOAD_DEFAULT
+            userAgentString = StreamExtractor.MOBILE_CHROME_UA
+            setSupportMultipleWindows(false)
+        }
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                val uri = request?.url ?: return false
+                val scheme = uri.scheme?.lowercase() ?: ""
+                if (scheme != "http" && scheme != "https") {
+                    return true
+                }
+                val host = uri.host?.lowercase() ?: ""
+                if (host.contains("play.google.com") || host.contains("apps.apple.com")) {
+                    return true
+                }
+                return false
             }
-        })
 
-        exoPlayer = player
-        binding.playerView.player = player
-        player.setMediaSource(finalMediaSource)
-        player.repeatMode = Player.REPEAT_MODE_ONE
-        player.playWhenReady = true
-        player.prepare()
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                webViewProgress.visibility = View.GONE
+                val title = view?.title?.trim()
+                tvVideoTitle.text = if (!title.isNullOrBlank()) title else "${currentPlatform.displayName} Web Player"
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    val code = error?.errorCode ?: return
+                    if (code == ERROR_HOST_LOOKUP || code == ERROR_CONNECT || code == ERROR_TIMEOUT) {
+                        showError(
+                            "Connection Error",
+                            "Couldn't load the web page. Check your internet connection and retry."
+                        )
+                    }
+                }
+            }
+        }
+
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                if (newProgress in 1..99) {
+                    webViewProgress.visibility = View.VISIBLE
+                    webViewProgress.progress = newProgress
+                } else {
+                    webViewProgress.visibility = View.GONE
+                }
+            }
+
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (view == null) return
+                if (webFullscreenView != null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                webFullscreenView = view
+                customViewCallback = callback
+                webFullscreenContainer.addView(
+                    view,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
+                webFullscreenContainer.visibility = View.VISIBLE
+                topOverlay.visibility = View.GONE
+                webActionBar.visibility = View.GONE
+            }
+
+            override fun onHideCustomView() {
+                exitWebFullscreen()
+            }
+        }
+
+        webInitialized = true
+    }
+
+    private fun exitWebFullscreen() {
+        val fsView = webFullscreenView ?: return
+        webFullscreenContainer.removeView(fsView)
+        webFullscreenContainer.visibility = View.GONE
+        webFullscreenView = null
+        customViewCallback?.onCustomViewHidden()
+        customViewCallback = null
+        topOverlay.visibility = View.VISIBLE
+        if (isWebMode) {
+            webActionBar.visibility = View.VISIBLE
+        }
+    }
+
+    private fun showWebPlayer(url: String, fallbackReason: String? = null) {
+        extractJob?.cancel()
+        releasePlayer()
+        initWebViewIfNeeded()
+
+        isWebMode = true
+        loadingOverlay.visibility = View.GONE
+        errorContainer.visibility = View.GONE
+        playerView.visibility = View.GONE
+        webViewContainer.visibility = View.VISIBLE
+        webActionBar.visibility = View.VISIBLE
+        tvPlatformBadge.text = "${currentPlatform.displayName} • Web Player"
+        tvVideoTitle.text = "Loading in Web Player..."
+        tvWebHint.text = if (!fallbackReason.isNullOrBlank() && fallbackReason.lowercase().contains("login")) {
+            "Web Player (tap play)"
+        } else {
+            "Web Player Mode"
+        }
+
+        webView.onResume()
+        webView.loadUrl(url)
+    }
+
+    private fun stopWebView() {
+        if (!webInitialized) return
+        exitWebFullscreen()
+        webView.stopLoading()
+        webView.loadUrl("about:blank")
+        webView.onPause()
     }
 
     private fun showError(title: String, message: String) {
-        binding.loadingOverlay.visibility = View.GONE
-        binding.topOverlay.visibility = View.VISIBLE
-        binding.tvErrorTitle.text = title
-        binding.tvErrorMessage.text = message
-        binding.errorContainer.visibility = View.VISIBLE
+        releasePlayer()
+        stopWebView()
+        loadingOverlay.visibility = View.GONE
+        webViewContainer.visibility = View.GONE
+        playerView.visibility = View.GONE
+        errorContainer.visibility = View.VISIBLE
+        tvErrorTitle.text = title
+        tvErrorMessage.text = message
     }
 
-    private fun updateEngineAndRetry() {
-        binding.btnUpdateEngineError.isEnabled = false
-        binding.btnUpdateEngineError.text = "Updating..."
-        lifecycleScope.launch {
-            val res = StreamExtractor.updateEngine(this@PlayerActivity)
-            binding.btnUpdateEngineError.isEnabled = true
-            binding.btnUpdateEngineError.text = "Update Engine"
-            res.onSuccess { msg ->
-                Toast.makeText(this@PlayerActivity, msg, Toast.LENGTH_SHORT).show()
-                currentUrl?.let { startExtraction(it) }
-            }.onFailure { err ->
-                Toast.makeText(
-                    this@PlayerActivity,
-                    "Engine update failed: ${err.message}",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        }
-    }
-
-    private fun openInSystemBrowser(url: String) {
+    private fun openInExternalBrowser(url: String) {
+        val uri = Uri.parse(url)
         try {
-            val browserIntent = Intent.makeMainSelectorActivity(
-                Intent.ACTION_MAIN,
-                Intent.CATEGORY_APP_BROWSER
-            ).apply {
-                data = Uri.parse(url)
+            val chromeIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                setPackage("com.android.chrome")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            startActivity(browserIntent)
-        } catch (_: Exception) {
+            startActivity(chromeIntent)
+        } catch (_: ActivityNotFoundException) {
             try {
-                val chooser = Intent.createChooser(Intent(Intent.ACTION_VIEW, Uri.parse(url)), "Open in Browser")
+                val browserIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val chooser = Intent.createChooser(browserIntent, "Open in Browser")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    chooser.putExtra(
+                        Intent.EXTRA_EXCLUDE_COMPONENTS,
+                        arrayOf(
+                            ComponentName(this, PlayerActivity::class.java),
+                            ComponentName(this, MainActivity::class.java)
+                        )
+                    )
+                }
                 startActivity(chooser)
             } catch (_: Exception) {
-                Toast.makeText(this, "No browser app found", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "No external browser found.", Toast.LENGTH_SHORT).show()
             }
         }
     }
 
-    private fun enterPipModeIfSupported() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-            Toast.makeText(this, "Picture-in-Picture requires Android 8+", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val videoSize = exoPlayer?.videoSize
-        val aspectRatio = if (videoSize != null && videoSize.width > 0 && videoSize.height > 0) {
-            val ratio = videoSize.width.toFloat() / videoSize.height.toFloat()
-            when {
-                ratio < 0.5f -> Rational(1, 2)
-                ratio > 2.2f -> Rational(22, 10)
-                else -> Rational(videoSize.width, videoSize.height)
+    private fun enterPipIfSupported() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        ) {
+            try {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(9, 16))
+                    .build()
+                enterPictureInPictureMode(params)
+            } catch (_: Exception) {
+                Toast.makeText(this, "Picture-in-Picture unavailable.", Toast.LENGTH_SHORT).show()
             }
         } else {
-            Rational(9, 16)
-        }
-
-        val params = PictureInPictureParams.Builder()
-            .setAspectRatio(aspectRatio)
-            .build()
-
-        try {
-            enterPictureInPictureMode(params)
-        } catch (_: Exception) {
-            // Ignore if device restricts PiP
-        }
-    }
-
-    override fun onUserLeaveHint() {
-        super.onUserLeaveHint()
-        if (exoPlayer?.isPlaying == true) {
-            enterPipModeIfSupported()
+            Toast.makeText(this, "PiP not supported on this device.", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -284,50 +505,60 @@ class PlayerActivity : AppCompatActivity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         if (isInPictureInPictureMode) {
-            binding.topOverlay.visibility = View.GONE
-            binding.playerView.useController = false
+            topOverlay.visibility = View.GONE
+            webActionBar.visibility = View.GONE
         } else {
-            binding.playerView.useController = true
-            binding.topOverlay.visibility = View.VISIBLE
+            if (webFullscreenView == null) {
+                topOverlay.visibility = View.VISIBLE
+                if (isWebMode) {
+                    webActionBar.visibility = View.VISIBLE
+                }
+            }
         }
     }
 
-    private fun isInPipMode(): Boolean {
-        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
-    }
-
-    private fun hideSystemBars() {
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        val controller = WindowInsetsControllerCompat(window, binding.root)
-        controller.hide(WindowInsetsCompat.Type.systemBars())
-        controller.systemBarsBehavior =
-            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    private fun extractFirstUrl(text: String): String? {
+        val regex = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
+        return regex.find(text)?.value?.trimEnd('.', ',', ')', ']', '"', '\'')
     }
 
     private fun releasePlayer() {
-        binding.playerView.player = null
         exoPlayer?.release()
         exoPlayer = null
+        playerView.player = null
     }
 
     override fun onPause() {
         super.onPause()
-        if (!isInPipMode()) {
+        if (webInitialized) {
+            CookieManager.getInstance().flush()
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N || !isInPictureInPictureMode) {
+                webView.onPause()
+            }
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N || !isInPictureInPictureMode) {
             exoPlayer?.pause()
         }
     }
 
-    override fun onStop() {
-        super.onStop()
-        if (isInPipMode()) {
-            releasePlayer()
-            finish()
+    override fun onResume() {
+        super.onResume()
+        if (webInitialized && isWebMode) {
+            webView.onResume()
         }
     }
 
     override fun onDestroy() {
         extractJob?.cancel()
+        activityScope.cancel()
         releasePlayer()
+        if (webInitialized) {
+            exitWebFullscreen()
+            webView.stopLoading()
+            webView.loadUrl("about:blank")
+            webView.removeAllViews()
+            webView.destroy()
+        }
         super.onDestroy()
     }
 
