@@ -17,6 +17,7 @@ import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -88,6 +89,7 @@ class PlayerActivity : AppCompatActivity() {
     private var webInitialized = false
     private var isWebMode = false
     private var isNativePlaying = false
+    private var sniffedStreamUrl: String? = null
     private var webFullscreenView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
@@ -160,6 +162,7 @@ class PlayerActivity : AppCompatActivity() {
 
         btnWebRetryNative.setOnClickListener { startNativeExtractionOnly(currentUrl) }
         btnWebReload.setOnClickListener {
+            sniffedStreamUrl = null
             if (webInitialized) {
                 webView.reload()
             } else {
@@ -205,18 +208,12 @@ class PlayerActivity : AppCompatActivity() {
         finish()
     }
 
-    /**
-     * FAST RACE MODE:
-     * Immediately starts loading the WebView in the foreground so users see the video
-     * in ~2-3 seconds instead of waiting 30 seconds for yt-dlp.
-     * In parallel, tries yt-dlp for native ad-free ExoPlayer; if it succeeds quickly,
-     * smoothly switches to Native HD playback.
-     */
     private fun startFastPlayback(url: String) {
         extractJob?.cancel()
         releasePlayer()
         isNativePlaying = false
-        showWebPlayer(url, "Loading fast...")
+        sniffedStreamUrl = null
+        showWebPlayer(url, "Loading video...")
 
         val prefs = getSharedPreferences("linkplay_prefs", Context.MODE_PRIVATE)
         val quality = VideoQuality.fromId(prefs.getString("video_quality", VideoQuality.AUTO.id))
@@ -224,13 +221,12 @@ class PlayerActivity : AppCompatActivity() {
         extractJob = activityScope.launch {
             val result = StreamExtractor.extract(this@PlayerActivity, url, quality)
             result.onSuccess { stream ->
-                if (!isFinishing && !isDestroyed) {
+                if (!isFinishing && !isDestroyed && !isNativePlaying) {
                     playStream(stream)
                 }
             }.onFailure {
-                // Keep WebView playing cleanly without interrupting the user
                 if (isWebMode) {
-                    tvWebHint.text = "Web Player Mode"
+                    tvWebHint.text = "Clean Video Mode"
                 }
             }
         }
@@ -241,6 +237,7 @@ class PlayerActivity : AppCompatActivity() {
         stopWebView()
         isWebMode = false
         isNativePlaying = false
+        sniffedStreamUrl = null
 
         errorContainer.visibility = View.GONE
         webViewContainer.visibility = View.GONE
@@ -258,19 +255,39 @@ class PlayerActivity : AppCompatActivity() {
             val result = StreamExtractor.extract(this@PlayerActivity, url, quality)
             result.onSuccess { stream ->
                 playStream(stream)
-            }.onFailure { err ->
-                Toast.makeText(
-                    this@PlayerActivity,
-                    "Using Web Player (${err.message})",
-                    Toast.LENGTH_SHORT
-                ).show()
-                showWebPlayer(url)
+            }.onFailure {
+                showWebPlayer(url, "Clean Video Mode")
             }
         }
     }
 
     @OptIn(UnstableApi::class)
+    private fun playDirectVideoUrl(directUrl: String, referer: String) {
+        if (isNativePlaying || isFinishing || isDestroyed) return
+        val headers = mutableMapOf(
+            "User-Agent" to StreamExtractor.MOBILE_CHROME_UA,
+            "Referer" to referer
+        )
+        val cookie = CookieManager.getInstance().getCookie(referer)
+        if (!cookie.isNullOrBlank()) {
+            headers["Cookie"] = cookie
+        }
+        playStream(
+            ExtractedStream(
+                title = "${currentPlatform.displayName} Video",
+                uploader = currentPlatform.displayName,
+                platform = currentPlatform,
+                videoUrl = directUrl,
+                audioUrl = null,
+                headers = headers,
+                originalUrl = currentUrl
+            )
+        )
+    }
+
+    @OptIn(UnstableApi::class)
     private fun playStream(stream: ExtractedStream) {
+        extractJob?.cancel()
         releasePlayer()
         stopWebView()
         isWebMode = false
@@ -281,7 +298,7 @@ class PlayerActivity : AppCompatActivity() {
         errorContainer.visibility = View.GONE
         webViewContainer.visibility = View.GONE
         playerView.visibility = View.VISIBLE
-        tvPlatformBadge.text = "${stream.platform.displayName} • Native"
+        tvPlatformBadge.text = "${stream.platform.displayName} • Pure Video"
         tvVideoTitle.text = stream.title
 
         val dataSourceFactory = DefaultHttpDataSource.Factory()
@@ -310,7 +327,7 @@ class PlayerActivity : AppCompatActivity() {
             player.addListener(object : Player.Listener {
                 override fun onPlayerError(error: PlaybackException) {
                     isNativePlaying = false
-                    showWebPlayer(stream.originalUrl, "Web Player Mode")
+                    showWebPlayer(stream.originalUrl, "Clean Video Mode")
                 }
             })
             player.prepare()
@@ -343,6 +360,21 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         webView.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                val reqUrl = request?.url?.toString() ?: return null
+                if (!isNativePlaying && sniffedStreamUrl == null && isDirectVideoUrl(reqUrl)) {
+                    sniffedStreamUrl = reqUrl
+                    val pageRef = currentUrl
+                    activityScope.launch {
+                        playDirectVideoUrl(reqUrl, pageRef)
+                    }
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?
@@ -364,14 +396,16 @@ class PlayerActivity : AppCompatActivity() {
                 webViewProgress.visibility = View.GONE
                 val title = view?.title?.trim()
                 if (!isNativePlaying) {
-                    tvVideoTitle.text = if (!title.isNullOrBlank()) title else "${currentPlatform.displayName} Web Player"
+                    tvVideoTitle.text = if (!title.isNullOrBlank()) title else "${currentPlatform.displayName} Video"
                 }
-                injectPopupDismissAndAutoPlay(view)
+                injectPureVideoMode(view)
                 activityScope.launch {
-                    delay(1200)
-                    if (isWebMode) injectPopupDismissAndAutoPlay(webView)
-                    delay(2000)
-                    if (isWebMode) injectPopupDismissAndAutoPlay(webView)
+                    repeat(10) {
+                        delay(450)
+                        if (isWebMode && !isNativePlaying) {
+                            injectPureVideoMode(webView)
+                        }
+                    }
                 }
             }
 
@@ -433,42 +467,71 @@ class PlayerActivity : AppCompatActivity() {
         webInitialized = true
     }
 
+    private fun isDirectVideoUrl(rawUrl: String): Boolean {
+        val u = rawUrl.lowercase()
+        if (u.startsWith("blob:") || u.startsWith("data:")) return false
+        val isMp4 = u.contains(".mp4") && (
+            u.contains("fbcdn.net") ||
+                u.contains("cdninstagram.com") ||
+                u.contains("tiktokcdn.com") ||
+                u.contains("byteoversea.com") ||
+                u.contains("ibytedtos.com") ||
+                u.contains("video")
+            )
+        val isMimeVideo = u.contains("mime_type=video_mp4") || u.contains("content-type=video")
+        return (isMp4 || isMimeVideo) && !u.contains(".m4a") && !u.contains("bytestart=")
+    }
+
     /**
-     * Dismisses TikTok "Watch this video on TikTok / Not now" modals,
-     * hides app-install banners, and triggers inline video playback.
+     * Pure Video Mode for WebView fallback:
+     * Strips TikTok / Facebook / Instagram headers, popups, and install banners,
+     * and pins the <video> element full-screen with inline controls & autoplay.
      */
-    private fun injectPopupDismissAndAutoPlay(view: WebView?) {
-        if (view == null || !isWebMode) return
+    private fun injectPureVideoMode(view: WebView?) {
+        if (view == null || !isWebMode || isNativePlaying) return
         val js = """
             (function() {
               try {
-                // 1. Click "Not now" / "Continue on web" / dismiss buttons
+                // 1. Click dismiss / "Not now" buttons if a modal appears
                 var btns = document.querySelectorAll('button, a, div[role="button"]');
                 for (var i = 0; i < btns.length; i++) {
                   var t = (btns[i].innerText || btns[i].textContent || '').trim().toLowerCase();
-                  if (t === 'not now' || t === 'stay on web' || t === 'continue on web' || t === 'dismiss') {
+                  if (t === 'not now' || t === 'stay on web' || t === 'continue on web' || t === 'dismiss' || t === 'close') {
                     btns[i].click();
                   }
                 }
 
-                // 2. Ensure inline video elements can play automatically
+                // 2. Find the main <video> element
                 var videos = document.querySelectorAll('video');
+                var mainVideo = null;
                 for (var v = 0; v < videos.length; v++) {
-                  videos[v].setAttribute('playsinline', 'true');
-                  videos[v].setAttribute('webkit-playsinline', 'true');
-                  videos[v].controls = true;
-                  if (videos[v].paused) {
-                    var p = videos[v].play();
-                    if (p && p.catch) p.catch(function(){});
+                  if (!mainVideo || videos[v].offsetHeight > mainVideo.offsetHeight) {
+                    mainVideo = videos[v];
                   }
                 }
 
-                // 3. Hide sticky bottom "Open App" banners (Instagram / TikTok)
-                var links = document.querySelectorAll('a, button');
-                for (var j = 0; j < links.length; j++) {
-                  var txt = (links[j].innerText || '').trim().toLowerCase();
-                  if (txt === 'open instagram' || txt === 'open app' || txt === 'get the full experience') {
-                    links[j].style.display = 'none';
+                // 3. If found, isolate it full-screen and hide all surrounding chrome
+                if (mainVideo) {
+                  document.documentElement.style.background = '#000';
+                  document.body.style.background = '#000';
+                  document.body.style.overflow = 'hidden';
+
+                  mainVideo.setAttribute('playsinline', 'true');
+                  mainVideo.setAttribute('webkit-playsinline', 'true');
+                  mainVideo.controls = true;
+                  mainVideo.style.cssText = 'position:fixed !important;inset:0 !important;width:100vw !important;height:100vh !important;max-width:100vw !important;max-height:100vh !important;object-fit:contain !important;background:#000 !important;z-index:2147483647 !important;';
+
+                  if (mainVideo.paused) {
+                    var p = mainVideo.play();
+                    if (p && p.catch) p.catch(function(){});
+                  }
+
+                  // Hide common overlay sheets/headers/banners
+                  var overlays = document.querySelectorAll('header, footer, [role="dialog"], [class*="banner"], [class*="modal"], [class*="Sheet"], [class*="drawer"]');
+                  for (var k = 0; k < overlays.length; k++) {
+                    if (!overlays[k].contains(mainVideo)) {
+                      overlays[k].style.display = 'none';
+                    }
                   }
                 }
               } catch(e) {}
@@ -490,7 +553,7 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun showWebPlayer(url: String, hint: String = "Web Player Mode") {
+    private fun showWebPlayer(url: String, hint: String = "Clean Video Mode") {
         initWebViewIfNeeded()
 
         isWebMode = true
@@ -499,7 +562,7 @@ class PlayerActivity : AppCompatActivity() {
         playerView.visibility = View.GONE
         webViewContainer.visibility = View.VISIBLE
         webActionBar.visibility = View.VISIBLE
-        tvPlatformBadge.text = "${currentPlatform.displayName} • Web Player"
+        tvPlatformBadge.text = "${currentPlatform.displayName} • Clean Video"
         tvVideoTitle.text = "Loading..."
         tvWebHint.text = hint
 
