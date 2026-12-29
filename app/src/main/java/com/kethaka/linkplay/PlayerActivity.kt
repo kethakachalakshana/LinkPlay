@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.util.Rational
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -90,6 +91,10 @@ class PlayerActivity : AppCompatActivity() {
     private var isWebMode = false
     private var isNativePlaying = false
     private var sniffedStreamUrl: String? = null
+    private val failedNativeUrls = mutableSetOf<String>()
+    private var triedInstagramEmbed = false
+    private var triedInstagramDesktopFallback = false
+    private var isInstagramEmbedPage = false
     private var webFullscreenView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
@@ -113,8 +118,14 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
 
-        currentUrl = UrlCleaner.cleanUrl(incoming)
-        currentPlatform = UrlCleaner.detectPlatform(currentUrl)
+        val cleaned = UrlCleaner.cleanUrl(incoming)
+        currentPlatform = UrlCleaner.detectPlatform(cleaned)
+        currentUrl = if (currentPlatform == UrlCleaner.Platform.INSTAGRAM) {
+            cleanInstagramCanonicalUrl(cleaned)
+        } else {
+            cleaned
+        }
+
         tvPlatformBadge.text = currentPlatform.displayName
         tvVideoTitle.text = "Loading..."
 
@@ -156,21 +167,21 @@ class PlayerActivity : AppCompatActivity() {
         btnBack.setOnClickListener { handleBackNavigation() }
         btnPip.setOnClickListener { enterPipIfSupported() }
         btnOpenBrowserTop.setOnClickListener {
-            val activeUrl = if (isWebMode) webView.url ?: currentUrl else currentUrl
+            val activeUrl = if (isWebMode) currentUrl else currentUrl
             openInExternalBrowser(activeUrl)
         }
 
         btnWebRetryNative.setOnClickListener { startNativeExtractionOnly(currentUrl) }
         btnWebReload.setOnClickListener {
+            failedNativeUrls.clear()
             sniffedStreamUrl = null
-            if (webInitialized) {
-                webView.reload()
-            } else {
-                showWebPlayer(currentUrl)
-            }
+            triedInstagramEmbed = false
+            triedInstagramDesktopFallback = false
+            isInstagramEmbedPage = false
+            startFastPlayback(currentUrl)
         }
         btnWebExternal.setOnClickListener {
-            openInExternalBrowser(webView.url ?: currentUrl)
+            openInExternalBrowser(currentUrl)
         }
 
         btnRetry.setOnClickListener { startFastPlayback(currentUrl) }
@@ -213,7 +224,24 @@ class PlayerActivity : AppCompatActivity() {
         releasePlayer()
         isNativePlaying = false
         sniffedStreamUrl = null
-        showWebPlayer(url, "Loading video...")
+        triedInstagramEmbed = false
+        triedInstagramDesktopFallback = false
+        isInstagramEmbedPage = false
+
+        val initialWebUrl = if (currentPlatform == UrlCleaner.Platform.INSTAGRAM) {
+            val embed = extractInstagramEmbedUrl(url)
+            if (embed != null) {
+                triedInstagramEmbed = true
+                isInstagramEmbedPage = true
+                embed
+            } else {
+                url
+            }
+        } else {
+            url
+        }
+
+        showWebPlayer(initialWebUrl, "Loading video...")
 
         val prefs = getSharedPreferences("linkplay_prefs", Context.MODE_PRIVATE)
         val quality = VideoQuality.fromId(prefs.getString("video_quality", VideoQuality.AUTO.id))
@@ -256,7 +284,12 @@ class PlayerActivity : AppCompatActivity() {
             result.onSuccess { stream ->
                 playStream(stream)
             }.onFailure {
-                showWebPlayer(url, "Clean Video Mode")
+                val fallbackUrl = if (currentPlatform == UrlCleaner.Platform.INSTAGRAM) {
+                    extractInstagramEmbedUrl(url) ?: url
+                } else {
+                    url
+                }
+                showWebPlayer(fallbackUrl, "Clean Video Mode")
             }
         }
     }
@@ -264,8 +297,14 @@ class PlayerActivity : AppCompatActivity() {
     @OptIn(UnstableApi::class)
     private fun playDirectVideoUrl(directUrl: String, referer: String) {
         if (isNativePlaying || isFinishing || isDestroyed) return
+        if (directUrl in failedNativeUrls) return
+        val ua = if (currentPlatform == UrlCleaner.Platform.INSTAGRAM) {
+            StreamExtractor.DESKTOP_UA
+        } else {
+            StreamExtractor.MOBILE_CHROME_UA
+        }
         val headers = mutableMapOf(
-            "User-Agent" to StreamExtractor.MOBILE_CHROME_UA,
+            "User-Agent" to ua,
             "Referer" to referer
         )
         val cookie = CookieManager.getInstance().getCookie(referer)
@@ -326,12 +365,45 @@ class PlayerActivity : AppCompatActivity() {
             player.setMediaSource(finalSource)
             player.addListener(object : Player.Listener {
                 override fun onPlayerError(error: PlaybackException) {
+                    failedNativeUrls.add(stream.videoUrl)
                     isNativePlaying = false
-                    showWebPlayer(stream.originalUrl, "Clean Video Mode")
+                    val fallbackUrl = if (currentPlatform == UrlCleaner.Platform.INSTAGRAM) {
+                        cleanInstagramCanonicalUrl(stream.originalUrl)
+                    } else {
+                        stream.originalUrl
+                    }
+                    showWebPlayer(fallbackUrl, "Clean Video Mode")
                 }
             })
             player.prepare()
             player.playWhenReady = true
+        }
+    }
+
+    inner class WebVideoBridge {
+        @JavascriptInterface
+        fun onVideoUrlFound(rawUrl: String?) {
+            val url = rawUrl?.trim() ?: return
+            if (!url.startsWith("http") || url.contains(".m4a")) return
+            if (url in failedNativeUrls) return
+            runOnUiThread {
+                if (!isNativePlaying && !isFinishing && !isDestroyed) {
+                    sniffedStreamUrl = url
+                    playDirectVideoUrl(url, currentUrl)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onInstagramEmbedUnavailable() {
+            runOnUiThread {
+                if (isWebMode && !isNativePlaying && isInstagramEmbedPage && !triedInstagramDesktopFallback) {
+                    triedInstagramDesktopFallback = true
+                    isInstagramEmbedPage = false
+                    webView.settings.userAgentString = StreamExtractor.DESKTOP_UA
+                    webView.loadUrl(cleanInstagramCanonicalUrl(currentUrl))
+                }
+            }
         }
     }
 
@@ -355,9 +427,15 @@ class PlayerActivity : AppCompatActivity() {
             allowContentAccess = false
             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             cacheMode = WebSettings.LOAD_DEFAULT
-            userAgentString = StreamExtractor.MOBILE_CHROME_UA
+            userAgentString = if (currentPlatform == UrlCleaner.Platform.INSTAGRAM) {
+                StreamExtractor.DESKTOP_UA
+            } else {
+                StreamExtractor.MOBILE_CHROME_UA
+            }
             setSupportMultipleWindows(false)
         }
+
+        webView.addJavascriptInterface(WebVideoBridge(), "LinkPlayBridge")
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
@@ -365,10 +443,10 @@ class PlayerActivity : AppCompatActivity() {
                 request: WebResourceRequest?
             ): WebResourceResponse? {
                 val reqUrl = request?.url?.toString() ?: return null
-                if (!isNativePlaying && sniffedStreamUrl == null && isDirectVideoUrl(reqUrl)) {
+                if (!isNativePlaying && sniffedStreamUrl == null && reqUrl !in failedNativeUrls && isDirectVideoUrl(reqUrl)) {
                     sniffedStreamUrl = reqUrl
                     val pageRef = currentUrl
-                    activityScope.launch {
+                    runOnUiThread {
                         playDirectVideoUrl(reqUrl, pageRef)
                     }
                 }
@@ -394,16 +472,31 @@ class PlayerActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 webViewProgress.visibility = View.GONE
+
+                if (currentPlatform == UrlCleaner.Platform.INSTAGRAM && !triedInstagramEmbed && url != null) {
+                    val embed = extractInstagramEmbedUrl(url)
+                    if (embed != null) {
+                        triedInstagramEmbed = true
+                        isInstagramEmbedPage = true
+                        currentUrl = cleanInstagramCanonicalUrl(url)
+                        view?.loadUrl(embed)
+                        return
+                    }
+                }
+
                 val title = view?.title?.trim()
                 if (!isNativePlaying) {
                     tvVideoTitle.text = if (!title.isNullOrBlank()) title else "${currentPlatform.displayName} Video"
                 }
-                injectPureVideoMode(view)
+
+                injectPureVideoMode(view, checkFallback = false)
                 activityScope.launch {
-                    repeat(10) {
-                        delay(450)
+                    for (attempt in 1..10) {
+                        delay(420)
                         if (isWebMode && !isNativePlaying) {
-                            injectPureVideoMode(webView)
+                            injectPureVideoMode(webView, checkFallback = (attempt == 6))
+                        } else {
+                            break
                         }
                     }
                 }
@@ -467,12 +560,31 @@ class PlayerActivity : AppCompatActivity() {
         webInitialized = true
     }
 
+    private fun extractInstagramEmbedUrl(url: String): String? {
+        val match = Regex("""instagram\.com/(reel|reels|p|tv)/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+            .find(url) ?: return null
+        val rawType = match.groupValues[1].lowercase()
+        val type = if (rawType == "reels") "reel" else rawType
+        val code = match.groupValues[2]
+        return "https://www.instagram.com/$type/$code/embed/"
+    }
+
+    private fun cleanInstagramCanonicalUrl(url: String): String {
+        val match = Regex("""instagram\.com/(reel|reels|p|tv)/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+            .find(url) ?: return url
+        val rawType = match.groupValues[1].lowercase()
+        val type = if (rawType == "reels") "reel" else rawType
+        val code = match.groupValues[2]
+        return "https://www.instagram.com/$type/$code/"
+    }
+
     private fun isDirectVideoUrl(rawUrl: String): Boolean {
         val u = rawUrl.lowercase()
         if (u.startsWith("blob:") || u.startsWith("data:")) return false
         val isMp4 = u.contains(".mp4") && (
             u.contains("fbcdn.net") ||
                 u.contains("cdninstagram.com") ||
+                u.contains("scontent") ||
                 u.contains("tiktokcdn.com") ||
                 u.contains("byteoversea.com") ||
                 u.contains("ibytedtos.com") ||
@@ -482,18 +594,31 @@ class PlayerActivity : AppCompatActivity() {
         return (isMp4 || isMimeVideo) && !u.contains(".m4a") && !u.contains("bytestart=")
     }
 
-    /**
-     * Pure Video Mode for WebView fallback:
-     * Strips TikTok / Facebook / Instagram headers, popups, and install banners,
-     * and pins the <video> element full-screen with inline controls & autoplay.
-     */
-    private fun injectPureVideoMode(view: WebView?) {
+    private fun injectPureVideoMode(view: WebView?, checkFallback: Boolean) {
         if (view == null || !isWebMode || isNativePlaying) return
         val js = """
             (function() {
               try {
-                // 1. Click dismiss / "Not now" buttons if a modal appears
-                var btns = document.querySelectorAll('button, a, div[role="button"]');
+                var isIg = location.hostname.indexOf('instagram.com') !== -1;
+                var isIgEmbed = isIg && location.pathname.indexOf('/embed') !== -1;
+
+                // 0. On Instagram, grab direct video_url from HTML/JSON and hand off to Native ExoPlayer
+                if (isIg && window.LinkPlayBridge) {
+                  var html = document.documentElement ? document.documentElement.innerHTML : '';
+                  var m = html.match(/"video_url"\s*:\s*"([^"]+)"/);
+                  if (m && m[1]) {
+                    try {
+                      var decoded = JSON.parse('"' + m[1] + '"');
+                      if (decoded && decoded.indexOf('http') === 0) {
+                        window.LinkPlayBridge.onVideoUrlFound(decoded);
+                        return;
+                      }
+                    } catch(e2) {}
+                  }
+                }
+
+                // 1. Click dismiss / "Not now" / "Continue on web" buttons
+                var btns = document.querySelectorAll('button, a, div[role="button"], span');
                 for (var i = 0; i < btns.length; i++) {
                   var t = (btns[i].innerText || btns[i].textContent || '').trim().toLowerCase();
                   if (t === 'not now' || t === 'stay on web' || t === 'continue on web' || t === 'dismiss' || t === 'close') {
@@ -501,16 +626,30 @@ class PlayerActivity : AppCompatActivity() {
                   }
                 }
 
-                // 2. Find the main <video> element
+                // 1b. On Instagram embed/reel, tap play button overlay to mount <video>
+                if (isIg) {
+                  var playEls = document.querySelectorAll('.VideoSpritePlayButton, .EmbedVideo, [aria-label="Play"], [aria-label="Play video"], svg[aria-label="Play"]');
+                  for (var pIdx = 0; pIdx < playEls.length; pIdx++) {
+                    var target = playEls[pIdx].closest ? (playEls[pIdx].closest('button, a, div') || playEls[pIdx]) : playEls[pIdx];
+                    if (target && target.click) target.click();
+                  }
+                }
+
+                // 2. Find main <video> element
                 var videos = document.querySelectorAll('video');
                 var mainVideo = null;
                 for (var v = 0; v < videos.length; v++) {
+                  var vSrc = videos[v].currentSrc || videos[v].src || '';
+                  if (isIg && window.LinkPlayBridge && vSrc.indexOf('http') === 0) {
+                    window.LinkPlayBridge.onVideoUrlFound(vSrc);
+                    return;
+                  }
                   if (!mainVideo || videos[v].offsetHeight > mainVideo.offsetHeight) {
                     mainVideo = videos[v];
                   }
                 }
 
-                // 3. If found, isolate it full-screen and hide all surrounding chrome
+                // 3. Isolate <video> full-screen and hide all chrome/popups
                 if (mainVideo) {
                   document.documentElement.style.background = '#000';
                   document.body.style.background = '#000';
@@ -519,24 +658,30 @@ class PlayerActivity : AppCompatActivity() {
                   mainVideo.setAttribute('playsinline', 'true');
                   mainVideo.setAttribute('webkit-playsinline', 'true');
                   mainVideo.controls = true;
+                  mainVideo.muted = false;
                   mainVideo.style.cssText = 'position:fixed !important;inset:0 !important;width:100vw !important;height:100vh !important;max-width:100vw !important;max-height:100vh !important;object-fit:contain !important;background:#000 !important;z-index:2147483647 !important;';
 
                   if (mainVideo.paused) {
                     var p = mainVideo.play();
-                    if (p && p.catch) p.catch(function(){});
+                    if (p && p.catch) p.catch(function() {
+                      mainVideo.muted = true;
+                      var p2 = mainVideo.play();
+                      if (p2 && p2.catch) p2.catch(function(){});
+                    });
                   }
 
-                  // Hide common overlay sheets/headers/banners
-                  var overlays = document.querySelectorAll('header, footer, [role="dialog"], [class*="banner"], [class*="modal"], [class*="Sheet"], [class*="drawer"]');
+                  var overlays = document.querySelectorAll('header, footer, [role="dialog"], [class*="banner"], [class*="modal"], [class*="Sheet"], [class*="drawer"], .Header, .Footer, .Feedback, .SocialProof, .Caption');
                   for (var k = 0; k < overlays.length; k++) {
                     if (!overlays[k].contains(mainVideo)) {
                       overlays[k].style.display = 'none';
                     }
                   }
+                } else if (isIgEmbed && __CHECK_FALLBACK__ && window.LinkPlayBridge) {
+                  window.LinkPlayBridge.onInstagramEmbedUnavailable();
                 }
               } catch(e) {}
             })();
-        """.trimIndent()
+        """.trimIndent().replace("__CHECK_FALLBACK__", checkFallback.toString())
         view.evaluateJavascript(js, null)
     }
 
@@ -555,6 +700,12 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun showWebPlayer(url: String, hint: String = "Clean Video Mode") {
         initWebViewIfNeeded()
+
+        webView.settings.userAgentString = if (currentPlatform == UrlCleaner.Platform.INSTAGRAM) {
+            StreamExtractor.DESKTOP_UA
+        } else {
+            StreamExtractor.MOBILE_CHROME_UA
+        }
 
         isWebMode = true
         loadingOverlay.visibility = View.GONE
@@ -692,6 +843,7 @@ class PlayerActivity : AppCompatActivity() {
         releasePlayer()
         if (webInitialized) {
             exitWebFullscreen()
+            webView.removeJavascriptInterface("LinkPlayBridge")
             webView.stopLoading()
             webView.loadUrl("about:blank")
             webView.removeAllViews()
