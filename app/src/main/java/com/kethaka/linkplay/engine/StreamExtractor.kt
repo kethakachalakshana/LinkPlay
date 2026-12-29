@@ -72,15 +72,8 @@ object StreamExtractor {
         val resolvedUrl = resolveRedirectsIfNeeded(cleanedUrl, platform)
 
         runCatching {
-            try {
-                executeExtraction(resolvedUrl, quality.formatSelector, DESKTOP_UA, platform)
-            } catch (firstErr: Exception) {
-                val rawMsg = (firstErr.message ?: "").lowercase()
-                if (isAuthOrAudienceBlock(rawMsg)) {
-                    throw firstErr
-                }
-                executeExtraction(resolvedUrl, "best", MOBILE_CHROME_UA, platform)
-            }
+            val ua = if (platform == UrlCleaner.Platform.TIKTOK) MOBILE_CHROME_UA else DESKTOP_UA
+            executeExtraction(resolvedUrl, quality.formatSelector, ua, platform)
         }.recoverCatching { err ->
             throw Exception(mapFriendlyError(err.message ?: "", platform))
         }
@@ -97,7 +90,8 @@ object StreamExtractor {
             addOption("--no-playlist")
             addOption("--no-warnings")
             addOption("--no-check-certificates")
-            addOption("--socket-timeout", "18")
+            addOption("--socket-timeout", "7")
+            addOption("--retries", "1")
             addOption("--user-agent", userAgent)
             addOption("-f", formatSelector)
         }
@@ -169,17 +163,6 @@ object StreamExtractor {
         )
     }
 
-    private fun isAuthOrAudienceBlock(lowerMsg: String): Boolean {
-        return lowerMsg.contains("private") ||
-            lowerMsg.contains("login") ||
-            lowerMsg.contains("sign in") ||
-            lowerMsg.contains("cookies") ||
-            lowerMsg.contains("isn't available to everyone") ||
-            lowerMsg.contains("certain audiences") ||
-            lowerMsg.contains("age-restricted") ||
-            lowerMsg.contains("inappropriate")
-    }
-
     private fun resolveRedirectsIfNeeded(url: String, platform: UrlCleaner.Platform): String {
         val shouldResolve = url.contains("/share/") ||
             url.contains("fb.watch") ||
@@ -192,11 +175,11 @@ object StreamExtractor {
         val ua = if (url.contains("tiktok") || url.contains("/share/")) MOBILE_CHROME_UA else DESKTOP_UA
         return try {
             var current = url
-            repeat(6) {
+            repeat(4) {
                 val conn = (URL(current).openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = false
-                    connectTimeout = 8000
-                    readTimeout = 8000
+                    connectTimeout = 3500
+                    readTimeout = 3500
                     requestMethod = "GET"
                     setRequestProperty("User-Agent", ua)
                 }
@@ -292,22 +275,20 @@ object StreamExtractor {
                 msg.contains("certain audiences") ||
                 msg.contains("age-restricted") ||
                 msg.contains("inappropriate") ->
-                "This ${platform.displayName} video is age- or audience-restricted. Switching to Web Player."
+                "Age/audience restricted on ${platform.displayName}."
             msg.contains("private") || msg.contains("login") || msg.contains("sign in") || msg.contains("cookies") ->
-                "This ${platform.displayName} video requires login for direct streaming. Switching to Web Player."
+                "Login required on ${platform.displayName}."
             msg.contains("unavailable") || msg.contains("not found") || msg.contains("404") ->
                 "This video is unavailable or has been removed."
             msg.contains("rate-limit") || msg.contains("429") || msg.contains("too many requests") ->
-                "${platform.displayName} temporarily rate-limited direct access. Switching to Web Player."
+                "Rate-limited by ${platform.displayName}."
             msg.contains("unable to resolve") || msg.contains("timed out") || msg.contains("network") ->
-                "Network error. Please check your internet connection and retry."
+                "Network timeout."
             else ->
                 raw.lines().firstOrNull { it.contains("ERROR:", ignoreCase = true) }
                     ?.replace("ERROR:", "", ignoreCase = true)
                     ?.trim()
-                    ?: raw.trim().take(240).ifBlank {
-                        "Couldn't extract direct stream."
-                    }
+                    ?: raw.trim().take(200).ifBlank { "Couldn't extract direct stream." }
         }
     }
 }

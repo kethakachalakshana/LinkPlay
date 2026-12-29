@@ -48,6 +48,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class PlayerActivity : AppCompatActivity() {
@@ -86,6 +87,7 @@ class PlayerActivity : AppCompatActivity() {
     private var exoPlayer: ExoPlayer? = null
     private var webInitialized = false
     private var isWebMode = false
+    private var isNativePlaying = false
     private var webFullscreenView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
@@ -114,7 +116,7 @@ class PlayerActivity : AppCompatActivity() {
         tvPlatformBadge.text = currentPlatform.displayName
         tvVideoTitle.text = "Loading..."
 
-        startNativeExtraction(currentUrl)
+        startFastPlayback(currentUrl)
     }
 
     private fun bindViews() {
@@ -156,7 +158,7 @@ class PlayerActivity : AppCompatActivity() {
             openInExternalBrowser(activeUrl)
         }
 
-        btnWebRetryNative.setOnClickListener { startNativeExtraction(currentUrl) }
+        btnWebRetryNative.setOnClickListener { startNativeExtractionOnly(currentUrl) }
         btnWebReload.setOnClickListener {
             if (webInitialized) {
                 webView.reload()
@@ -168,7 +170,7 @@ class PlayerActivity : AppCompatActivity() {
             openInExternalBrowser(webView.url ?: currentUrl)
         }
 
-        btnRetry.setOnClickListener { startNativeExtraction(currentUrl) }
+        btnRetry.setOnClickListener { startFastPlayback(currentUrl) }
         btnOpenBrowserError.setOnClickListener { openInExternalBrowser(currentUrl) }
         btnUpdateEngineError.setOnClickListener {
             btnUpdateEngineError.isEnabled = false
@@ -203,10 +205,42 @@ class PlayerActivity : AppCompatActivity() {
         finish()
     }
 
-    private fun startNativeExtraction(url: String) {
+    /**
+     * FAST RACE MODE:
+     * Immediately starts loading the WebView in the foreground so users see the video
+     * in ~2-3 seconds instead of waiting 30 seconds for yt-dlp.
+     * In parallel, tries yt-dlp for native ad-free ExoPlayer; if it succeeds quickly,
+     * smoothly switches to Native HD playback.
+     */
+    private fun startFastPlayback(url: String) {
+        extractJob?.cancel()
+        releasePlayer()
+        isNativePlaying = false
+        showWebPlayer(url, "Loading fast...")
+
+        val prefs = getSharedPreferences("linkplay_prefs", Context.MODE_PRIVATE)
+        val quality = VideoQuality.fromId(prefs.getString("video_quality", VideoQuality.AUTO.id))
+
+        extractJob = activityScope.launch {
+            val result = StreamExtractor.extract(this@PlayerActivity, url, quality)
+            result.onSuccess { stream ->
+                if (!isFinishing && !isDestroyed) {
+                    playStream(stream)
+                }
+            }.onFailure {
+                // Keep WebView playing cleanly without interrupting the user
+                if (isWebMode) {
+                    tvWebHint.text = "Web Player Mode"
+                }
+            }
+        }
+    }
+
+    private fun startNativeExtractionOnly(url: String) {
         extractJob?.cancel()
         stopWebView()
         isWebMode = false
+        isNativePlaying = false
 
         errorContainer.visibility = View.GONE
         webViewContainer.visibility = View.GONE
@@ -225,18 +259,12 @@ class PlayerActivity : AppCompatActivity() {
             result.onSuccess { stream ->
                 playStream(stream)
             }.onFailure { err ->
-                val reason = err.message ?: "Direct stream unavailable."
-                val lower = reason.lowercase()
-                if (lower.contains("unavailable or has been removed")) {
-                    showError("Video Unavailable", reason)
-                } else {
-                    Toast.makeText(
-                        this@PlayerActivity,
-                        "Opening in Web Player...",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    showWebPlayer(url, reason)
-                }
+                Toast.makeText(
+                    this@PlayerActivity,
+                    "Using Web Player (${err.message})",
+                    Toast.LENGTH_SHORT
+                ).show()
+                showWebPlayer(url)
             }
         }
     }
@@ -244,7 +272,9 @@ class PlayerActivity : AppCompatActivity() {
     @OptIn(UnstableApi::class)
     private fun playStream(stream: ExtractedStream) {
         releasePlayer()
+        stopWebView()
         isWebMode = false
+        isNativePlaying = true
         currentPlatform = stream.platform
 
         loadingOverlay.visibility = View.GONE
@@ -256,8 +286,8 @@ class PlayerActivity : AppCompatActivity() {
 
         val dataSourceFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15000)
-            .setReadTimeoutMs(20000)
+            .setConnectTimeoutMs(12000)
+            .setReadTimeoutMs(15000)
             .setDefaultRequestProperties(stream.headers)
 
         val userAgent = stream.headers["User-Agent"] ?: stream.headers["user-agent"]
@@ -279,12 +309,8 @@ class PlayerActivity : AppCompatActivity() {
             player.setMediaSource(finalSource)
             player.addListener(object : Player.Listener {
                 override fun onPlayerError(error: PlaybackException) {
-                    Toast.makeText(
-                        this@PlayerActivity,
-                        "Playback issue — switching to Web Player...",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    showWebPlayer(stream.originalUrl, error.message)
+                    isNativePlaying = false
+                    showWebPlayer(stream.originalUrl, "Web Player Mode")
                 }
             })
             player.prepare()
@@ -337,7 +363,16 @@ class PlayerActivity : AppCompatActivity() {
                 super.onPageFinished(view, url)
                 webViewProgress.visibility = View.GONE
                 val title = view?.title?.trim()
-                tvVideoTitle.text = if (!title.isNullOrBlank()) title else "${currentPlatform.displayName} Web Player"
+                if (!isNativePlaying) {
+                    tvVideoTitle.text = if (!title.isNullOrBlank()) title else "${currentPlatform.displayName} Web Player"
+                }
+                injectPopupDismissAndAutoPlay(view)
+                activityScope.launch {
+                    delay(1200)
+                    if (isWebMode) injectPopupDismissAndAutoPlay(webView)
+                    delay(2000)
+                    if (isWebMode) injectPopupDismissAndAutoPlay(webView)
+                }
             }
 
             override fun onReceivedError(
@@ -349,10 +384,12 @@ class PlayerActivity : AppCompatActivity() {
                 if (request?.isForMainFrame == true && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     val code = error?.errorCode ?: return
                     if (code == ERROR_HOST_LOOKUP || code == ERROR_CONNECT || code == ERROR_TIMEOUT) {
-                        showError(
-                            "Connection Error",
-                            "Couldn't load the web page. Check your internet connection and retry."
-                        )
+                        if (!isNativePlaying) {
+                            showError(
+                                "Connection Error",
+                                "Couldn't load the web page. Check your internet connection and retry."
+                            )
+                        }
                     }
                 }
             }
@@ -396,6 +433,50 @@ class PlayerActivity : AppCompatActivity() {
         webInitialized = true
     }
 
+    /**
+     * Dismisses TikTok "Watch this video on TikTok / Not now" modals,
+     * hides app-install banners, and triggers inline video playback.
+     */
+    private fun injectPopupDismissAndAutoPlay(view: WebView?) {
+        if (view == null || !isWebMode) return
+        val js = """
+            (function() {
+              try {
+                // 1. Click "Not now" / "Continue on web" / dismiss buttons
+                var btns = document.querySelectorAll('button, a, div[role="button"]');
+                for (var i = 0; i < btns.length; i++) {
+                  var t = (btns[i].innerText || btns[i].textContent || '').trim().toLowerCase();
+                  if (t === 'not now' || t === 'stay on web' || t === 'continue on web' || t === 'dismiss') {
+                    btns[i].click();
+                  }
+                }
+
+                // 2. Ensure inline video elements can play automatically
+                var videos = document.querySelectorAll('video');
+                for (var v = 0; v < videos.length; v++) {
+                  videos[v].setAttribute('playsinline', 'true');
+                  videos[v].setAttribute('webkit-playsinline', 'true');
+                  videos[v].controls = true;
+                  if (videos[v].paused) {
+                    var p = videos[v].play();
+                    if (p && p.catch) p.catch(function(){});
+                  }
+                }
+
+                // 3. Hide sticky bottom "Open App" banners (Instagram / TikTok)
+                var links = document.querySelectorAll('a, button');
+                for (var j = 0; j < links.length; j++) {
+                  var txt = (links[j].innerText || '').trim().toLowerCase();
+                  if (txt === 'open instagram' || txt === 'open app' || txt === 'get the full experience') {
+                    links[j].style.display = 'none';
+                  }
+                }
+              } catch(e) {}
+            })();
+        """.trimIndent()
+        view.evaluateJavascript(js, null)
+    }
+
     private fun exitWebFullscreen() {
         val fsView = webFullscreenView ?: return
         webFullscreenContainer.removeView(fsView)
@@ -409,9 +490,7 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun showWebPlayer(url: String, fallbackReason: String? = null) {
-        extractJob?.cancel()
-        releasePlayer()
+    private fun showWebPlayer(url: String, hint: String = "Web Player Mode") {
         initWebViewIfNeeded()
 
         isWebMode = true
@@ -421,12 +500,8 @@ class PlayerActivity : AppCompatActivity() {
         webViewContainer.visibility = View.VISIBLE
         webActionBar.visibility = View.VISIBLE
         tvPlatformBadge.text = "${currentPlatform.displayName} • Web Player"
-        tvVideoTitle.text = "Loading in Web Player..."
-        tvWebHint.text = if (!fallbackReason.isNullOrBlank() && fallbackReason.lowercase().contains("login")) {
-            "Web Player (tap play)"
-        } else {
-            "Web Player Mode"
-        }
+        tvVideoTitle.text = "Loading..."
+        tvWebHint.text = hint
 
         webView.onResume()
         webView.loadUrl(url)
