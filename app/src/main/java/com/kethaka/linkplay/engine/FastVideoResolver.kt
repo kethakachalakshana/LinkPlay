@@ -21,6 +21,7 @@ object FastVideoResolver {
                     UrlCleaner.Platform.TIKTOK -> resolveTikTok(rawUrl)
                     UrlCleaner.Platform.INSTAGRAM -> resolveInstagram(rawUrl)
                     UrlCleaner.Platform.FACEBOOK -> resolveFacebook(rawUrl)
+                    else -> null
                 }
             } catch (_: Exception) {
                 null
