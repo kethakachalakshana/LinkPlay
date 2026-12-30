@@ -69,13 +69,13 @@ object StreamExtractor {
 
         val cleanedUrl = UrlCleaner.cleanUrl(rawUrl)
         val platform = UrlCleaner.detectPlatform(cleanedUrl)
-        val resolvedUrl = resolveRedirectsIfNeeded(cleanedUrl, platform)
+        val resolvedUrl = resolveRedirectsIfNeeded(cleanedUrl)
 
         runCatching {
             val ua = if (platform == UrlCleaner.Platform.TIKTOK) MOBILE_CHROME_UA else DESKTOP_UA
             executeExtraction(resolvedUrl, quality.formatSelector, ua, platform)
         }.recoverCatching { err ->
-            throw Exception(mapFriendlyError(err.message ?: "", platform))
+            throw Exception(mapFriendlyError(err.message ?: ""))
         }
     }
 
@@ -90,8 +90,9 @@ object StreamExtractor {
             addOption("--no-playlist")
             addOption("--no-warnings")
             addOption("--no-check-certificates")
-            addOption("--socket-timeout", "7")
+            addOption("--socket-timeout", "6")
             addOption("--retries", "1")
+            addOption("--extractor-retries", "1")
             addOption("--user-agent", userAgent)
             addOption("-f", formatSelector)
         }
@@ -100,8 +101,8 @@ object StreamExtractor {
         val rawOut = response.out.trim()
         val jsonStart = rawOut.indexOf('{')
         if (jsonStart == -1) {
-            val detail = response.err.ifBlank { rawOut }.take(320)
-            throw Exception(detail.ifBlank { "No stream response from extractor." })
+            val detail = response.err.ifBlank { rawOut }.take(300)
+            throw Exception(detail.ifBlank { "No stream response." })
         }
 
         val rootJson = JSONObject(rawOut.substring(jsonStart))
@@ -109,11 +110,11 @@ object StreamExtractor {
 
         val title = targetJson.optString("title")
             .ifBlank { rootJson.optString("title") }
-            .ifBlank { "${platform.displayName} Video" }
+            .ifBlank { "Now Playing" }
 
         val uploader = targetJson.optString("uploader")
             .ifBlank { targetJson.optString("channel") }
-            .ifBlank { platform.displayName }
+            .ifBlank { "" }
 
         val headers = mutableMapOf<String, String>()
         collectHeaders(rootJson, headers)
@@ -149,8 +150,7 @@ object StreamExtractor {
             videoUrl = pickFallbackFormat(formats, headers)
         }
 
-        val finalVideoUrl = videoUrl
-            ?: throw Exception("No playable direct stream found.")
+        val finalVideoUrl = videoUrl ?: throw Exception("No playable direct stream found.")
 
         return ExtractedStream(
             title = title,
@@ -163,23 +163,24 @@ object StreamExtractor {
         )
     }
 
-    private fun resolveRedirectsIfNeeded(url: String, platform: UrlCleaner.Platform): String {
-        val shouldResolve = url.contains("/share/") ||
-            url.contains("fb.watch") ||
-            url.contains("vt.tiktok") ||
-            url.contains("vm.tiktok") ||
-            platform == UrlCleaner.Platform.FACEBOOK
+    private fun resolveRedirectsIfNeeded(url: String): String {
+        val lower = url.lowercase()
+        val shouldResolve = lower.contains("/share/") ||
+            lower.contains("fb.watch") ||
+            lower.contains("fb.me") ||
+            lower.contains("vt.tiktok") ||
+            lower.contains("vm.tiktok")
 
         if (!shouldResolve) return url
 
-        val ua = if (url.contains("tiktok") || url.contains("/share/")) MOBILE_CHROME_UA else DESKTOP_UA
+        val ua = if (lower.contains("tiktok") || lower.contains("/share/")) MOBILE_CHROME_UA else DESKTOP_UA
         return try {
             var current = url
-            repeat(4) {
+            for (step in 0 until 4) {
                 val conn = (URL(current).openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = false
-                    connectTimeout = 3500
-                    readTimeout = 3500
+                    connectTimeout = 2500
+                    readTimeout = 2500
                     requestMethod = "GET"
                     setRequestProperty("User-Agent", ua)
                 }
@@ -268,27 +269,23 @@ object StreamExtractor {
         return null
     }
 
-    private fun mapFriendlyError(raw: String, platform: UrlCleaner.Platform): String {
+    private fun mapFriendlyError(raw: String): String {
         val msg = raw.lowercase()
         return when {
             msg.contains("isn't available to everyone") ||
                 msg.contains("certain audiences") ||
                 msg.contains("age-restricted") ||
+                msg.contains("under 18") ||
                 msg.contains("inappropriate") ->
-                "Age/audience restricted on ${platform.displayName}."
+                "AGE_LOCKED"
             msg.contains("private") || msg.contains("login") || msg.contains("sign in") || msg.contains("cookies") ->
-                "Login required on ${platform.displayName}."
+                "PRIVATE_LOCKED"
             msg.contains("unavailable") || msg.contains("not found") || msg.contains("404") ->
                 "This video is unavailable or has been removed."
-            msg.contains("rate-limit") || msg.contains("429") || msg.contains("too many requests") ->
-                "Rate-limited by ${platform.displayName}."
             msg.contains("unable to resolve") || msg.contains("timed out") || msg.contains("network") ->
-                "Network timeout."
+                "Network error. Check your internet connection and retry."
             else ->
-                raw.lines().firstOrNull { it.contains("ERROR:", ignoreCase = true) }
-                    ?.replace("ERROR:", "", ignoreCase = true)
-                    ?.trim()
-                    ?: raw.trim().take(200).ifBlank { "Couldn't extract direct stream." }
+                "Couldn't load this video stream."
         }
     }
 }
